@@ -124,6 +124,7 @@ end
 ---@field private spinner CopilotChat.ui.spinner.Spinner
 ---@field private chat_overlay CopilotChat.ui.overlay.Overlay
 ---@field private last_changedtick number?
+---@field private streaming boolean
 ---@field private source CopilotChat.ui.chat.Source
 ---@field private sticky table<string>
 local Chat = class(function(self, config, on_buf_create)
@@ -134,6 +135,7 @@ local Chat = class(function(self, config, on_buf_create)
   self.token_count = nil
   self.token_max_count = nil
   self.messages = orderedmap()
+  self.streaming = false
 
   self.source = {
     bufnr = nil,
@@ -515,6 +517,10 @@ end
 function Chat:start()
   self:validate()
 
+  self:parse()
+  self:render()
+  self.streaming = true
+
   if self:focused() then
     utils.return_to_normal_mode()
   end
@@ -526,7 +532,10 @@ end
 --- Finish writing to the chat window.
 function Chat:finish()
   self.spinner:finish()
+  self.streaming = false
   vim.bo[self.bufnr].modifiable = true
+  self:parse()
+  self:render()
   if self.config.auto_insert_mode and self:focused() then
     vim.cmd('startinsert')
   end
@@ -536,7 +545,29 @@ end
 ---@param message CopilotChat.ui.chat.Message
 ---@param replace boolean? If true, replaces the last message if it has same role
 function Chat:add_message(message, replace)
-  local current_message = self:get_message()
+  local was_streaming = self.streaming
+  local current_message
+  local is_streaming_chunk = false
+
+  if was_streaming then
+    local messages = self.messages:values()
+    current_message = messages[#messages]
+    is_streaming_chunk = not replace
+      and message.role == constants.ROLE.ASSISTANT
+      and current_message
+      and current_message.role == message.role
+      and (not message.id or current_message.id == message.id)
+
+    -- Submitted prompts and replacements need current section positions. Ordinary
+    -- response chunks can use the cached message without parsing the buffer.
+    if not is_streaming_chunk then
+      self.streaming = false
+      current_message = self:get_message()
+    end
+  else
+    current_message = self:get_message()
+  end
+
   local is_new = not current_message
     or current_message.role ~= message.role
     or (message.id and current_message.id ~= message.id)
@@ -548,7 +579,9 @@ function Chat:add_message(message, replace)
     self.messages:set(message.id, message)
 
     if current_message then
-      self:append('\n')
+      -- Leave a blank line after assistant messages so their final content line
+      -- remains inside the fold when the next section header begins.
+      self:append(current_message.role == constants.ROLE.ASSISTANT and '\n' or '\n')
     end
     self:append('# ' .. header .. ' (' .. message.id .. ') ' .. self.separator .. '\n\n')
     self:append(message.content)
@@ -577,6 +610,12 @@ function Chat:add_message(message, replace)
     -- Append to the current message
     current_message.content = current_message.content .. message.content
     self:append(message.content)
+  end
+
+  if was_streaming and not is_streaming_chunk then
+    self:parse()
+    self:render()
+    self.streaming = true
   end
 end
 
@@ -684,6 +723,11 @@ end
 ---@protected
 function Chat:parse()
   self:validate()
+
+  -- Stream chunks update the cached message directly; parse once streaming ends.
+  if self.streaming then
+    return false
+  end
 
   -- Skip parsing if buffer hasn't changed
   local changedtick = vim.api.nvim_buf_get_changedtick(self.bufnr)
@@ -812,6 +856,10 @@ end
 ---@protected
 function Chat:render()
   self:validate()
+
+  if self.streaming then
+    return
+  end
 
   local highlight_ns = vim.api.nvim_create_namespace('copilot-chat-headers')
   vim.api.nvim_buf_clear_namespace(self.bufnr, highlight_ns, 0, -1) -- Clear previous highlights
